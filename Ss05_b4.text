@@ -1,0 +1,118 @@
+BÀI 4: Tích hợp - Thiết kế ChatMemory bền vững (Persistent Memory) cho Booking Agent
+
+1. Giải pháp thiết kế và phân tách phiên chat
+
+Gốc rễ sự cố:
+- InMemoryChatMemory lưu lịch sử trong RAM của một JVM đơn lẻ. Khi triển khai Production với nhiều Kubernetes Pods phía sau Load Balancer, mỗi request chat có thể rơi vào pod khác nhau. Pod B không thể truy xuất lịch sử mà pod A vừa ghi -> AI "mất trí nhớ" giữa chừng.
+- Lịch sử sống trong RAM nên mọi lần pod restart để cập nhật code đều xóa sạch toàn bộ cuộc trò chuyện của khách hàng.
+
+Giải pháp: Chuyển trạng thái hội thoại ra khỏi pod, đưa vào nguồn dữ liệu dùng chung:
+- Dùng JdbcChatMemory ghi/đọc lịch sử vào bảng trong MySQL (bảng do Spring AI tự khởi tạo qua Schema utility). Tất cả các pod cùng kết nối tới một MySQL tập trung -> mọi pod đều thấy chung một lịch sử.
+- Đây chính là mô hình "stateless pods + stateful database": pod chỉ chịu trách nhiệm suy luận, mọi trạng thái nằm ở tầng lưu trữ bền vững.
+
+Phân tách phiên chat an toàn (Session-safety) bằng conversationId:
+- Trạng thái hội thoại được khóa bởi khóa (key) conversationId. MessageChatMemoryAdvisor dùng key này (đúng hằng số ChatMemory.CONVERSATION_ID = "chat_memory_conversation_id") để truy vấn lại toàn bộ lịch sử trước khi sinh câu trả lời và nối thêm cặp (user, assistant) sau khi trả lời xong.
+- Vì vậy, nếu không có cơ chế gán ID riêng cho từng khách, hai khách hàng khác nhau có thể đọc/nối nhầm lịch sử của nhau trên cùng một pod. Do đó mọi cuộc hội thoại phải mang một conversationId duy nhất.
+- Luồng vận hành: lượt chat đầu tiên client chưa có ID -> server sinh UUID ngẫu nhiên, dùng làm Session ID và trả về cho client; các lượt tiếp theo client gửi kèm conversationId này để AI tiếp tục đúng ngữ cảnh. Nhờ ID được khách hàng mang theo trong request, hệ thống không cần sticky session, không phụ thuộc vào việc Load Balancer giữ cùng một pod.
+
+2. Mã nguồn Java cấu hình và Controller (đã tích hợp JdbcChatMemory)
+
+import javax.sql.DataSource;
+
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.jdbc.JdbcChatMemory;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+@Configuration
+public class DatabaseChatMemoryConfig {
+
+    // Bean JdbcChatMemory: lưu trữ tập trung lịch sử hội thoại vào MySQL thông qua JdbcTemplate.
+    // JdbcChatMemory tự tạo các bảng lưu trữ (CREATE TABLE IF NOT EXISTS) thông qua Schema utility.
+    @Bean
+    public JdbcChatMemory jdbcChatMemory(JdbcTemplate jdbcTemplate) {
+        return new JdbcChatMemory(jdbcTemplate);
+    }
+
+    // Cấu hình ChatClient gắn MessageChatMemoryAdvisor liên kết với JdbcChatMemory.
+    @Bean
+    public ChatClient bookingChatClient(ChatClient.Builder builder,
+                                        ChatMemory chatMemory,
+                                        BookingService bookingService) {
+        MessageChatMemoryAdvisor memoryAdvisor = MessageChatMemoryAdvisor.builder(chatMemory)
+                .chatMemoryRetrieveSize(20) // mỗi lượt truy xuất tối đa 20 message gần nhất
+                .build();
+
+        return builder
+                .defaultAdvisors(memoryAdvisor)
+                .defaultTools(bookingService)
+                .build();
+    }
+}
+
+--------------------------------------------------------------------------------
+
+import java.util.UUID;
+
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/api/booking")
+public class BookingController {
+
+    private final ChatClient chatClient;
+
+    public BookingController(ChatClient chatClient) {
+        this.chatClient = chatClient;
+    }
+
+    @GetMapping("/chat")
+    public BookingChatResponse chat(@RequestParam String message,
+                                    @RequestParam(required = false) String conversationId) {
+
+        // Logic phòng thủ: lượt chat đầu tiên (client không truyền conversationId)
+        // -> tự động khởi tạo UUID ngẫu nhiên làm Session ID cho phiên hội thoại.
+        String resolvedConversationId = (conversationId == null || conversationId.isBlank())
+                ? UUID.randomUUID().toString()
+                : conversationId;
+
+        // Gán conversationId vào thuộc tính ChatMemory.CONVERSATION_ID ("chat_memory_conversation_id")
+        // để MessageChatMemoryAdvisor biết đọc/ghi đúng phiên hội thoại của khách hàng này.
+        String reply = this.chatClient.prompt()
+                .user(message)
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, resolvedConversationId))
+                .call()
+                .content();
+
+        // Trả về conversationId để client lưu lại và gửi kèm ở những lượt chat sau.
+        return new BookingChatResponse(resolvedConversationId, reply);
+    }
+}
+
+// DTO gói kết quả: giúp client biết conversationId cần dùng cho các lượt tiếp theo.
+public record BookingChatResponse(String conversationId, String content) {}
+
+3. Thuyết minh kiến trúc đồng bộ dữ liệu
+
+- Một nguồn dữ liệu, nhiều worker: Tất cả pod (dù chạy trên node nào) đều ghi/đọc lịch sử vào chung một MySQL. JdbcChatMemory được chia sẻ qua JdbcTemplate với connection pool, mỗi pod mở kết nối riêng tới cùng database. Như vậy pod B nhận request thứ 3 vẫn đọc được lịch sử của request 1, 2 mà pod A xử lý, vì dữ liệu nằm trong DB chứ không nằm trong RAM pod nào.
+
+- Cơ chế đồng bộ qua MessageChatMemoryAdvisor (vòng đọc - sinh - ghi):
+  + Đọc (retrieve): trước khi gọi LLM, advisor truy vấn toàn bộ message của conversationId (giới hạn chatMemoryRetrieveSize) từ MySQL và nhúng làm ngữ cảnh vào prompt.
+  + Sinh (generate): LLM sinh câu trả lời dựa trên lịch sử đã lấy.
+  + Ghi (add): sau khi có phản hồi, advisor nối thêm message của user và của assistant vào đúng conversationId trong MySQL. Vì thao tác ghi diễn ra ngay trong luồng request (một transaction), lịch sử được cập nhật nhất quán cho mọi pod nhìn thấy ở lượt kế tiếp.
+
+- Load Balancer trở nên "không quan trọng": Trước đây hệ thống phụ thuộc LB giữ nguyên pod (sticky session) thì mới nhớ hội thoại; giờ mọi pod đều stateless và dựa vào conversationId để tự phục hồi ngữ cảnh từ DB, nên LB có thể định tuyến round-robin tùy ý mà không gây mất trí nhớ.
+
+- Chịu được khởi động lại và scale-out:
+  + Restart pod để cập nhật code: không mất gì, pod mới chỉ cần khởi động rồi truy xuất lịch sử từ MySQL.
+  + Scale-out thêm pod: chỉ cần tăng số replicas, không cần đồng bộ RAM giữa các instance vì không có trạng thái nội bộ nào cần copy - mở rộng ngang (horizontal scaling) trở nên tuyến tính và an toàn.
+
+- Điểm cần lưu ý vận hành: MySQL giờ là điểm tập trung (single source of truth) - nên bật replication/read-replica để chống quá tải đọc và tránh single point of failure, đồng thời đặt timeout cho JdbcTemplate. Đây là đánh đổi hợp lý so với việc phải chịu mất trí nhớ vì InMemoryChatMemory trong môi trường phân tán.
